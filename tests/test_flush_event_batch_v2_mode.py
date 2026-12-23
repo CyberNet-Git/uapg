@@ -44,6 +44,7 @@ async def test_flush_event_batch_v2_mode_calls_save_event_dual():
     history._event_store = MagicMock()
     history._registry = MagicMock()
     history._registry.get_storage_table = AsyncMock(return_value="evt_sensor")
+    history._registry.ensure_columns_from_typed_values = AsyncMock()
     history._typed_tables = {}
     history._schema_versions = {7: 1}
     history._db_query_timeout_sec = 5.0
@@ -83,6 +84,7 @@ async def test_flush_event_batch_v2_mode_calls_save_event_dual():
 
         assert store_cls.called, "EventStoreV2 was not constructed"
         store.save_event_dual.assert_awaited_once()
+        assert store.save_event_dual.await_args.kwargs["transaction"] is conn
         args = store.save_event_dual.await_args.args
         assert args[0] == 1
         assert args[1] == 7

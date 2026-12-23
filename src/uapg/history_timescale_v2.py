@@ -100,8 +100,7 @@ class HistoryTimescaleV2(HistoryTimescale):
     def events_storage_mode(self) -> StorageMode:
         return self._events_storage_mode
 
-    async def init(self) -> None:
-        await super().init()
+    async def _init_event_storage(self) -> None:
         if self._events_storage_mode == StorageMode.LEGACY:
             return
         migrator = SqlMigrator(
@@ -419,25 +418,30 @@ class HistoryTimescaleV2(HistoryTimescale):
             try:
 
                 async def _op() -> None:
+                    # До начала транзакции готовим схему. Во время записи нельзя
+                    # занимать второе соединение и коммитить typed-строку отдельно.
+                    prepared = []
+                    columns = {}
+                    tables = self._typed_tables.copy()
+                    for it in items:
+                        values = self._typed_values_from_json(it.event_data_json)
+                        if it.event_type_id not in tables and self._registry:
+                            tables[it.event_type_id] = await self._registry.get_storage_table(it.event_type_id)
+                        table = tables.get(it.event_type_id)
+                        if table and values:
+                            columns.setdefault(table, {}).update(values)
+                        prepared.append((it, values, table))
+                    for table, fields in columns.items():
+                        await self._registry.ensure_columns_from_typed_values(table, fields)
                     async with self._flush_on_connection(failed_pool) as conn:
-                        for it in items:
+                        gateway = ProcedureGateway(self._schema, conn, self.logger)
+                        store = EventStoreV2(self._schema, conn, self._registry, gateway, self.logger)
+                        for it, typed_values, table in prepared:
                             # Always persist OPC payload via uapg_save_event_v2
                             # (events_history.event_data + events_ts.legacy_row_id).
                             # Mode=v2 previously inserted only into events_ts without
                             # event_data → HistoryRead returned empty field values.
-                            typed_values = self._typed_values_from_json(it.event_data_json)
-                            table = self._typed_tables.get(it.event_type_id)
-                            if table is None and self._registry:
-                                table = await self._registry.get_storage_table(it.event_type_id)
                             schema_version = self._schema_versions.get(it.event_type_id, 1)
-                            gateway = ProcedureGateway(self._schema, conn, self.logger)
-                            store = EventStoreV2(
-                                self._schema,
-                                conn,
-                                self._registry,
-                                gateway,
-                                self.logger,
-                            )
                             await store.save_event_dual(
                                 it.source_db_id,
                                 it.event_type_id,
@@ -446,6 +450,7 @@ class HistoryTimescaleV2(HistoryTimescale):
                                 typed_values,
                                 table,
                                 schema_version,
+                                transaction=conn,
                             )
 
                 await self._run_db_operation(
@@ -458,16 +463,16 @@ class HistoryTimescaleV2(HistoryTimescale):
             except Exception as e:
                 if attempt == 1:
                     self.logger.error(
-                        "Flush event batch v2 failed, will reconnect and retry: %s",
+                        "Flush event batch v2 failed, will retry: %s",
                         e,
                     )
-                    await self._force_reconnect(failed_pool)
+                    await self._prepare_retry(failed_pool, e)
                 else:
                     self.logger.error("Flush event batch v2 failed after reconnect: %s", e)
                     raise
 
     async def save_event(self, event: Any) -> None:
-        if not should_write_v2(self._events_storage_mode) or not self._event_store:
+        if self._history_spool_dir or not should_write_v2(self._events_storage_mode) or not self._event_store:
             await super().save_event(event)
             return
 

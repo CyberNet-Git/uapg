@@ -487,6 +487,7 @@ class EventSchemaRegistry:
         typed_values: Dict[str, Any],
         *,
         ensure_columns: bool = True,
+        execute: Any = None,
     ) -> None:
         """Вставка строки в typed-таблицу.
 
@@ -514,7 +515,7 @@ class EventSchemaRegistry:
             ['"event_id"', '"event_timestamp"', '"source_id"'] + extra_cols
         )
         placeholders = ", ".join(f"${i}" for i in range(1, len(base_cols) + len(extra_cols) + 1))
-        await self._execute(
+        await (execute or self._execute)(
             f'''
             INSERT INTO "{self._schema}"."{table}" ({col_sql})
             VALUES ({placeholders})

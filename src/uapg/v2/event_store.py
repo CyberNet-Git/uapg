@@ -47,6 +47,8 @@ class EventStoreV2:
         typed_values: Dict[str, Any],
         physical_table: Optional[str],
         schema_version: int = 1,
+        *,
+        transaction: Any = None,
     ) -> Tuple[Optional[int], Optional[int]]:
         legacy_row_id, event_id = await self._gateway.save_event_v2(
             source_db_id,
@@ -62,6 +64,8 @@ class EventStoreV2:
                 event_timestamp,
                 source_db_id,
                 typed_values,
+                ensure_columns=transaction is None,
+                execute=transaction.execute if transaction is not None else None,
             )
         return legacy_row_id, event_id
 

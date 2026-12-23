@@ -6,7 +6,9 @@
 настраиваемой схеме с поддержкой TimescaleDB для временных рядов.
 """
 
+import base64
 import json
+import hashlib
 import asyncio
 import random
 import logging
@@ -16,6 +18,7 @@ import importlib.metadata as importlib_metadata
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Iterable, List, Optional, Tuple, Union, Dict, Callable, Coroutine
 
 import asyncpg
@@ -25,6 +28,7 @@ from asyncua.ua.ua_binary import variant_from_binary, variant_to_binary
 
 # Импорт для работы с зашифрованной конфигурацией
 from .db_manager import DatabaseManager
+from .history_spool import HistorySpool
 from .maintenance.online_indexes import (
     CORE_INDEX_SPECS,
     OBSOLETE_INDEX_SPECS,
@@ -153,6 +157,7 @@ class HistoryWriteBuffer:
         worker_restart_max_backoff_sec: float = DEFAULT_WORKER_RESTART_MAX_BACKOFF_SEC,
         flush_timeout_sec: float = DEFAULT_FLUSH_TIMEOUT_SEC,
         stall_timeout_sec: float = DEFAULT_WORKER_STALL_TIMEOUT_SEC,
+        spool: Optional[HistorySpool] = None,
     ) -> None:
         self._name = name
         self._logger = logger.getChild(f"buffer.{name}") if logger else logging.getLogger(f"HistoryWriteBuffer.{name}")
@@ -160,6 +165,7 @@ class HistoryWriteBuffer:
         self._max_batch_interval_sec = max(0.01, float(max_batch_interval_sec))
         self._durability_mode = durability_mode or "async"
         self._flush_func = flush_func
+        self._spool = spool
         # maxsize=0 означает неограниченную очередь
         self._queue: "asyncio.Queue[Any]" = asyncio.Queue(maxsize=max(0, int(queue_max_size)))
         self._task: Optional[asyncio.Task] = None
@@ -196,6 +202,7 @@ class HistoryWriteBuffer:
             "last_batch_size": 0,
             "max_batch_size_seen": 0,
             "flush_errors_total": 0,
+            "spool_errors_total": 0,
             "flush_timeouts_total": 0,
             "flush_dropped_items_total": 0,
             "last_flush_error": "",
@@ -203,12 +210,14 @@ class HistoryWriteBuffer:
         }
 
     def get_stats(self) -> Dict[str, Any]:
-        queue_size = self._queue.qsize()
-        queue_max_size = self._queue.maxsize
+        queue_size = self._spool.size if self._spool else self._queue.qsize()
+        queue_max_size = 0 if self._spool else self._queue.maxsize
         fill_ratio = (queue_size / queue_max_size) if queue_max_size > 0 else 0.0
         flush_duration = dict(self._stats["flush_duration"])
         return {
             "queue_size": queue_size,
+            "spool_enabled": self._spool is not None,
+            "spool_errors_total": self._stats["spool_errors_total"],
             "queue_max_size": queue_max_size,
             "queue_fill_ratio": fill_ratio,
             "enqueue_attempts_total": int(self._stats["enqueue_attempts_total"]),
@@ -388,6 +397,8 @@ class HistoryWriteBuffer:
 
     async def stop(self) -> None:
         self._stopped = True
+        if self._spool:
+            self._spool.ready.set()
         if self._restart_handle is not None:
             self._restart_handle.cancel()
             self._restart_handle = None
@@ -401,6 +412,8 @@ class HistoryWriteBuffer:
                     await self._task
                 except asyncio.CancelledError:
                     pass
+        if self._spool:
+            await self._spool.close()
 
     async def enqueue(self, item: Any, sync: bool = False) -> None:
         """
@@ -413,6 +426,18 @@ class HistoryWriteBuffer:
         self._stats["enqueue_attempts_total"] += 1
         self._last_enqueue_monotonic = time.monotonic()
         self.ensure_worker_running()
+
+        if self._spool is not None:
+            try:
+                future = await self._spool.append(item, sync_mode)
+            except Exception:
+                self._stats["spool_errors_total"] += 1
+                self._logger.critical("Cannot persist %s in local history spool", self._name, exc_info=True)
+                raise
+            self._stats["enqueued_total"] += 1
+            if future is not None:
+                await future
+            return
 
         if sync_mode:
             loop = asyncio.get_running_loop()
@@ -478,11 +503,35 @@ class HistoryWriteBuffer:
                 self._seconds_since(self._last_flush_monotonic),
             )
 
+    async def _spool_worker(self) -> None:
+        spool = self._spool
+        delay = 1.0
+        while not self._stopped or spool.size:
+            await spool.ready.wait()
+            try:
+                rows = await spool.peek(self._max_batch_size)
+                if not rows:
+                    continue
+                if await self._flush_pending([payload for _, payload in rows]):
+                    await spool.acknowledge(rows)
+                    delay = 1.0
+                    continue
+            except Exception:
+                self._stats["spool_errors_total"] += 1
+                self._logger.exception("Cannot read or acknowledge local history spool %s", self._name)
+            if self._stopped:
+                return
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30.0)
+
     async def _worker(self) -> None:
         """
         Основной цикл фонового воркера.
         Собирает пачки из очереди и передает их в flush_func.
         """
+        if self._spool is not None:
+            await self._spool_worker()
+            return
         pending: List[Any] = []
 
         try:
@@ -537,12 +586,13 @@ class HistoryWriteBuffer:
             )
             raise
 
-    async def _flush_pending(self, batch: List[Any]) -> None:
+    async def _flush_pending(self, batch: List[Any]) -> bool:
         if not batch:
-            return
+            return True
 
         started_at = time.perf_counter()
-        self._flush_started_monotonic = time.monotonic()
+        started_at_marker = time.monotonic()
+        self._flush_started_monotonic = started_at_marker
         try:
             if self._flush_timeout_sec > 0:
                 async with asyncio.timeout(self._flush_timeout_sec):
@@ -568,6 +618,7 @@ class HistoryWriteBuffer:
                 fut: Optional[asyncio.Future] = getattr(item, "future", None)
                 if fut is not None and not fut.done():
                     fut.set_result(now)
+            return True
         except Exception as e:
             duration_ms = (time.perf_counter() - started_at) * 1000.0
             duration_sec = duration_ms / 1000.0
@@ -582,7 +633,8 @@ class HistoryWriteBuffer:
                         f"flush timed out after {duration_sec:.1f}s (layer=buffer)"
                     )
             self._stats["flush_errors_total"] += 1
-            self._stats["flush_dropped_items_total"] += batch_size
+            if self._spool is None:
+                self._stats["flush_dropped_items_total"] += batch_size
             self._stats["last_flush_error"] = str(e)
             self._stats["last_batch_size"] = batch_size
             self._stats["max_batch_size_seen"] = max(
@@ -602,8 +654,10 @@ class HistoryWriteBuffer:
                 fut: Optional[asyncio.Future] = getattr(item, "future", None)
                 if fut is not None and not fut.done():
                     fut.set_exception(e)
+            return False
         finally:
-            self._flush_started_monotonic = None
+            if self._flush_started_monotonic == started_at_marker:
+                self._flush_started_monotonic = None
 
 try:
     from asyncua.common.events import get_event_properties_from_type_node
@@ -856,6 +910,7 @@ class HistoryTimescale(HistoryStorageInterface):
         history_read_max_response_rows: Optional[int] = None,
         history_read_continuation_max_entries: int = 1024,
         history_read_continuation_ttl_sec: float = 300.0,
+        history_spool_dir: Optional[str] = None,
         **kwargs
     ) -> None:
         """
@@ -945,8 +1000,7 @@ class HistoryTimescale(HistoryStorageInterface):
             else float(db_query_timeout_sec)
         )
         self._db_pool_close_timeout_sec = max(0.1, float(db_pool_close_timeout_sec))
-        # Пересоздание пула держит оба замка: без этих границ любой flush,
-        # вошедший в _ensure_pool, ждёт его неограниченно долго.
+        # Ограничиваем также ожидание пересоздания пула в _ensure_pool.
         self._db_pool_create_timeout_sec = max(1.0, float(db_pool_create_timeout_sec))
         self._db_lock_wait_timeout_sec = max(1.0, float(db_lock_wait_timeout_sec))
         # command_timeout действует внутри asyncpg и покрывает в том числе BEGIN,
@@ -989,6 +1043,7 @@ class HistoryTimescale(HistoryStorageInterface):
         self._history_write_max_batch_size = int(history_write_max_batch_size)
         self._history_write_max_batch_interval_sec = float(history_write_max_batch_interval_sec)
         self._history_write_queue_max_size = int(history_write_queue_max_size)
+        self._history_spool_dir = history_spool_dir
         self._history_write_durability_mode = history_write_durability_mode
         self._history_write_read_consistency_mode = history_write_read_consistency_mode
         self._history_cache_enabled = history_cache_enabled
@@ -1015,6 +1070,10 @@ class HistoryTimescale(HistoryStorageInterface):
         # Кэши метаданных (node_id / event_type -> внутренние идентификаторы)
         # Используются для снижения количества обращений к variable_metadata / event_sources / event_types.
         self._variable_metadata_cache: Dict[str, int] = {}
+        self._variable_types: Dict[int, str] = {}
+        # Упорядочиваем смену типа одной переменной и ограничиваем число
+        # одновременных проверок при первом кадре после старта.
+        self._type_locks = [asyncio.Lock() for _ in range(min(8, int(max_size)))]
         self._event_source_cache: Dict[str, int] = {}
         self._event_type_cache: Dict[str, int] = {}
 
@@ -1352,6 +1411,8 @@ class HistoryTimescale(HistoryStorageInterface):
     def _empty_buffer_metrics() -> Dict[str, Any]:
         return {
             "queue_size": 0,
+            "spool_enabled": False,
+            "spool_errors_total": 0,
             "queue_max_size": 0,
             "queue_fill_ratio": 0.0,
             "enqueue_attempts_total": 0,
@@ -1486,6 +1547,53 @@ class HistoryTimescale(HistoryStorageInterface):
             self.logger.error(f"Failed to update configuration: {e}")
             return False
 
+    async def _init_event_storage(self) -> None:
+        """В V2 сначала готовим таблицы и реестр типов для повтора событий."""
+
+    async def _start_write_buffers(self) -> None:
+        if not (self._history_write_batch_enabled or self._history_spool_dir):
+            return
+        if self._value_write_buffer is not None:
+            return
+
+        queues = []
+        try:
+            for name, flush, replay in (
+                ("variables", self._flush_variable_batch, self._replay_variables),
+                ("events", self._flush_event_batch, self._replay_events),
+            ):
+                spool = None
+                if self._history_spool_dir:
+                    # Разные БД на одном томе не должны читать журналы друг друга.
+                    target = [self._conn_params[k] for k in ("host", "port", "database")] + [self._schema]
+                    key = hashlib.sha256(json.dumps(target).encode()).hexdigest()[:24]
+                    spool = HistorySpool(
+                        Path(self._history_spool_dir) / key / f"{name}.sqlite3",
+                        self._history_write_queue_max_size,
+                    )
+                queue = HistoryWriteBuffer(
+                    name=name, logger=self.logger,
+                    max_batch_size=self._history_write_max_batch_size if self._history_write_batch_enabled else 1,
+                    max_batch_interval_sec=self._history_write_max_batch_interval_sec,
+                    queue_max_size=self._history_write_queue_max_size,
+                    durability_mode=self._history_write_durability_mode,
+                    flush_func=replay if spool else flush,
+                    flush_timeout_sec=self._buffer_flush_timeout_sec(),
+                    stall_timeout_sec=self._history_worker_stall_timeout_sec,
+                    spool=spool,
+                )
+                queues.append(queue)
+                if spool:
+                    await spool.open()
+                    self.logger.info("Opened %s history spool, pending=%d", name, spool.size)
+        except BaseException:
+            for queue in queues:
+                await queue.stop()
+            raise
+        self._value_write_buffer, self._event_write_buffer = queues
+        for queue in queues:
+            queue.start()
+
     async def init(self) -> None:
         """Инициализация подключения к базе данных и создание таблиц метаданных."""
         try:
@@ -1493,7 +1601,6 @@ class HistoryTimescale(HistoryStorageInterface):
             await self._ensure_pool()
 
             if not self._initialized:
-                await self._terminate_stale_backends()
                 await self._create_metadata_tables()
                 self._initialized = True
 
@@ -1501,39 +1608,12 @@ class HistoryTimescale(HistoryStorageInterface):
             if self._history_metadata_cache_enabled:
                 await self._init_metadata_cache()
 
-            # Инициализируем буферы записи истории при первом запуске
-            if self._history_write_batch_enabled:
-                if self._value_write_buffer is None:
-                    self._value_write_buffer = HistoryWriteBuffer(
-                        name="variables",
-                        logger=self.logger,
-                        max_batch_size=self._history_write_max_batch_size,
-                        max_batch_interval_sec=self._history_write_max_batch_interval_sec,
-                        queue_max_size=self._history_write_queue_max_size,
-                        durability_mode=self._history_write_durability_mode,
-                        flush_func=self._flush_variable_batch,
-                        flush_timeout_sec=self._buffer_flush_timeout_sec(),
-                        stall_timeout_sec=self._history_worker_stall_timeout_sec,
-                    )
-                    self._value_write_buffer.start()
-
-                if self._event_write_buffer is None:
-                    self._event_write_buffer = HistoryWriteBuffer(
-                        name="events",
-                        logger=self.logger,
-                        max_batch_size=self._history_write_max_batch_size,
-                        max_batch_interval_sec=self._history_write_max_batch_interval_sec,
-                        queue_max_size=self._history_write_queue_max_size,
-                        durability_mode=self._history_write_durability_mode,
-                        flush_func=self._flush_event_batch,
-                        flush_timeout_sec=self._buffer_flush_timeout_sec(),
-                        stall_timeout_sec=self._history_worker_stall_timeout_sec,
-                    )
-                    self._event_write_buffer.start()
-
-            # Инициализируем in-memory кэш последних значений из таблицы variables_last_value
             if self._history_last_values_cache_enabled:
                 await self._init_last_values_cache()
+
+            # Отложенные события должны попасть в тот же формат, что и новые.
+            await self._init_event_storage()
+            await self._start_write_buffers()
 
             if self._reconnect_task is None or self._reconnect_task.done():
                 self._stop_event.clear()
@@ -1818,6 +1898,7 @@ class HistoryTimescale(HistoryStorageInterface):
             'timeout': self._db_pool_create_timeout_sec,
             'command_timeout': self._effective_command_timeout_sec(),
             'init': self._configure_connection,
+            'max_inactive_connection_lifetime': 60.0,
         }
 
         exclude_params = {'user', 'password', 'database', 'host', 'port', 'min_size', 'max_size', 'sslmode', 'schema'}
@@ -1833,6 +1914,14 @@ class HistoryTimescale(HistoryStorageInterface):
         server_settings = dict(pool_params.get('server_settings') or {})
         if self._db_application_name:
             server_settings['application_name'] = self._db_application_name
+        # При потере маршрута клиентский close() может не дойти до PostgreSQL.
+        # Параметры старта сессии сохраняются и после RESET ALL при release().
+        if self._db_tcp_keepalive_idle_sec > 0:
+            server_settings.setdefault("tcp_keepalives_idle", str(self._db_tcp_keepalive_idle_sec))
+            server_settings.setdefault("tcp_keepalives_interval", str(self._db_tcp_keepalive_interval_sec))
+            server_settings.setdefault("tcp_keepalives_count", str(self._db_tcp_keepalive_count))
+            if self._db_tcp_user_timeout_sec > 0:
+                server_settings.setdefault("tcp_user_timeout", str(int(self._db_tcp_user_timeout_sec * 1000)))
         if server_settings:
             pool_params['server_settings'] = server_settings
 
@@ -1984,7 +2073,16 @@ class HistoryTimescale(HistoryStorageInterface):
         if pool is None:
             return
         try:
-            await asyncio.wait_for(pool.close(), timeout=self._db_pool_close_timeout_sec)
+            async with asyncio.timeout(self._db_pool_close_timeout_sec):
+                # Пул уже снят с публикации. В asyncpg close() ждёт только
+                # выданные соединения, поэтому сначала даём очереди acquire
+                # доработать на старом пуле в рамках того же бюджета времени.
+                while pool.get_size() > pool.get_idle_size():
+                    await asyncio.sleep(0.01)
+                await pool.close()
+        except asyncio.CancelledError:
+            pool.terminate()
+            raise
         except asyncio.TimeoutError:
             self.logger.warning(
                 "Timed out closing PostgreSQL pool during %s after %.1f seconds; terminating connections",
@@ -1994,6 +2092,7 @@ class HistoryTimescale(HistoryStorageInterface):
             pool.terminate()
         except Exception as e:
             self.logger.warning("Error closing PostgreSQL pool during %s: %r", reason, e, exc_info=True)
+            pool.terminate()
 
     @asynccontextmanager
     async def _bounded_lock(self, lock: asyncio.Lock, what: str):
@@ -2020,16 +2119,45 @@ class HistoryTimescale(HistoryStorageInterface):
 
     async def _create_pool_with_timeout(self, reason: str) -> asyncpg.Pool:
         pool_params = self._build_pool_params()
+        connect = pool_params.get("connect") or asyncpg.connect
+        init = pool_params.pop("init")
+
+        # В asyncpg 0.31 ожидающие acquire проходят проверку _closing ДО
+        # ожидания очереди. При close() они могут заново открыть уже закрытые
+        # соединения. Также gather прогрева не отменяет соседей при ошибке.
+        async def connect_if_open(*args, **kwargs):
+            if pool.is_closing():
+                raise asyncpg.InterfaceError("pool is closing")
+            conn = await connect(*args, **kwargs)
+            try:
+                if init and not pool.is_closing():
+                    await init(conn)
+                if pool.is_closing():
+                    raise asyncpg.InterfaceError("pool closed during connect")
+            except (Exception, asyncio.CancelledError):
+                conn.terminate()
+                raise
+            return conn
+
+        pool_params["connect"] = connect_if_open
+        # create_pool возвращает awaitable Pool. Сохраняем его до await,
+        # чтобы при частичном старте закрыть уже открывшиеся соединения.
+        pool = asyncpg.create_pool(**pool_params)
         try:
             async with asyncio.timeout(self._db_pool_create_timeout_sec):
-                return await asyncpg.create_pool(**pool_params)
-        except TimeoutError:
-            self._perf_inc("db_pool_wait_timeouts_total")
-            self.logger.error(
-                "Timed out after %.1fs creating PostgreSQL pool during %s",
-                self._db_pool_create_timeout_sec,
-                reason,
-            )
+                ready = await pool
+                if self._stopping:
+                    raise RuntimeError("HistoryTimescale is stopping")
+                return ready
+        except (Exception, asyncio.CancelledError) as exc:
+            pool.terminate()
+            if isinstance(exc, TimeoutError):
+                self._perf_inc("db_pool_wait_timeouts_total")
+                self.logger.error(
+                    "Timed out after %.1fs creating PostgreSQL pool during %s",
+                    self._db_pool_create_timeout_sec,
+                    reason,
+                )
             raise
 
     async def _ensure_pool(self) -> None:
@@ -2042,25 +2170,29 @@ class HistoryTimescale(HistoryStorageInterface):
             raise RuntimeError("HistoryTimescale is stopping")
         if self._is_pool_open(self._pool):
             return
-        if self._reconnect_lock.locked():
-            async with self._bounded_lock(self._reconnect_lock, "reconnect lock"):
-                pass
-            if self._is_pool_open(self._pool):
-                return
         async with self._bounded_lock(self._pool_lock, "pool lock"):
+            if self._stopping:
+                raise RuntimeError("HistoryTimescale is stopping")
             if self._is_pool_open(self._pool):
                 return
             self._pool = await self._create_pool_with_timeout("ensure_pool")
             self.logger.info("Connection pool created")
 
-    async def _is_pool_healthy(self) -> bool:
+    async def _is_pool_healthy(self) -> Optional[bool]:
+        """None означает, что для проверки не хватило свободного соединения."""
         try:
             await self._ensure_pool()
+            pool = self._pool
+            if pool.get_size() == pool.get_max_size() and pool.get_idle_size() == 0:
+                return None
+
             async def _op() -> Any:
-                async with self._pool.acquire(timeout=self._db_query_timeout_sec) as conn:
+                async with pool.acquire(timeout=self._db_query_timeout_sec) as conn:
                     return await conn.fetchval('SELECT 1', timeout=self._db_query_timeout_sec)
             val = await self._run_db_operation(_op(), "healthcheck")
             return val == 1
+        except asyncpg.TooManyConnectionsError:
+            return None if self._is_pool_open(self._pool) else False
         except Exception as e:
             # Логируем технические детали неудачной проверки соединения с PostgreSQL
             conn_params = getattr(self, "_conn_params", {}) or {}
@@ -2084,7 +2216,19 @@ class HistoryTimescale(HistoryStorageInterface):
         delay = self._reconnect_min_delay
         while not self._stop_event.is_set():
             try:
+                checked_pool = self._pool
                 healthy = await self._is_pool_healthy()
+                if healthy is False and self._was_healthy and self._is_pool_open(checked_pool):
+                    # После длительной паузы event loop локальный таймер может
+                    # сработать до обработки уже пришедшего ответа PostgreSQL.
+                    if self._pool is not checked_pool or self._stop_event.is_set():
+                        continue
+                    healthy = await self._is_pool_healthy()
+                if healthy is None:
+                    await asyncio.sleep(self._reconnect_min_delay)
+                    continue
+                if not healthy and self._pool is not checked_pool and self._is_pool_open(self._pool):
+                    continue
                 if healthy:
                     if not self._was_healthy:
                         # Соединение с PostgreSQL восстановлено
@@ -2166,7 +2310,7 @@ class HistoryTimescale(HistoryStorageInterface):
                             )
 
                 try:
-                    await self._force_reconnect(self._pool)
+                    await self._force_reconnect(checked_pool)
                     self.logger.info("Reconnected to database successfully")
                     delay = self._reconnect_min_delay
                 except Exception as e:
@@ -2296,171 +2440,57 @@ class HistoryTimescale(HistoryStorageInterface):
             except Exception:
                 pass
         self._reconnect_task = None
-        if self._pool:
-            pool = self._pool
-            self._pool = None
+        async with self._bounded_lock(self._pool_lock, "pool lock (stop)"):
+            pool, self._pool = self._pool, None
             await self._close_pool_with_timeout(pool, "stop")
+        self._variable_types.clear()
         self.logger.info("HistoryTimescale stopped")
 
-    async def _execute(self, query: str, *args) -> Any:
-        """
-        Выполнение SQL запроса.
-        
-        Args:
-            query: SQL запрос
-            *args: Аргументы для запроса
-            
-        Returns:
-            Результат выполнения запроса
-        """
-        await self._ensure_pool()
-        failed_pool = self._pool
-        try:
-            async def _op() -> Any:
-                async with failed_pool.acquire(timeout=self._db_query_timeout_sec) as conn:
-                    return await conn.execute(query, *args, timeout=self._db_query_timeout_sec)
-            result = await self._run_db_operation(_op(), "execute")
-            self._log_connection_restored_if_needed()
-            return result
-        except Exception as e:
-            if isinstance(e, asyncio.TimeoutError):
-                self.logger.error(f"Execute timed out, will reconnect without retrying: {e}")
-                await self._force_reconnect(failed_pool)
-                raise
-            # Ошибка выполнения запроса или проблемы с соединением — логируем как error
-            self.logger.error(f"Execute failed, will try to reconnect and retry: {e}")
-            # Попытка принудительного переподключения; при неудаче _force_reconnect сам залогирует critical и выбросит исключение
-            await self._force_reconnect(failed_pool)
-            # Вторая попытка выполнения запроса
+    async def _prepare_retry(self, pool: asyncpg.Pool, error: Exception) -> None:
+        if isinstance(error, asyncpg.TooManyConnectionsError):
+            # SQLSTATE 53300 при расширении: даём другим запросам вернуть
+            # уже открытое соединение в этот же пул.
+            await asyncio.sleep(0.1)
+            return
+        await self._force_reconnect(pool)
+
+    async def _query(self, operation: str, query: str, args: tuple) -> Any:
+        """Одна повторная попытка. При исчерпании слотов сохраняем рабочий пул."""
+        for attempt in (1, 2):
+            await self._ensure_pool()
+            pool = self._pool
+
+            async def run() -> Any:
+                async with pool.acquire(timeout=self._db_query_timeout_sec) as conn:
+                    method = getattr(conn, operation)
+                    return await method(query, *args, timeout=self._db_query_timeout_sec)
+
             try:
-                retry_pool = self._pool
-                async def _op_retry() -> Any:
-                    async with retry_pool.acquire(timeout=self._db_query_timeout_sec) as conn:
-                        return await conn.execute(query, *args, timeout=self._db_query_timeout_sec)
-                result = await self._run_db_operation(_op_retry(), "execute retry")
+                label = operation if attempt == 1 else f"{operation} retry"
+                result = await self._run_db_operation(run(), label)
                 self._log_connection_restored_if_needed()
                 return result
-            except Exception as e2:
-                # Ошибка выполнения SQL после переподключения — тоже error
-                self.logger.error(f"Execute failed after reconnect: {e2}")
-                raise
+            except Exception as exc:
+                if attempt == 2:
+                    self.logger.error("%s failed on retry: %s", operation, exc)
+                    raise
+                if isinstance(exc, TimeoutError):
+                    await self._force_reconnect(pool)
+                    raise
+                self.logger.warning("%s failed, will retry: %s", operation, exc)
+                await self._prepare_retry(pool, exc)
+
+    async def _execute(self, query: str, *args) -> Any:
+        return await self._query("execute", query, args)
 
     async def _fetch(self, query: str, *args) -> List[asyncpg.Record]:
-        """
-        Выполнение SQL запроса с возвратом результатов.
-        
-        Args:
-            query: SQL запрос
-            *args: Аргументы для запроса
-            
-        Returns:
-            Список записей
-        """
-        await self._ensure_pool()
-        failed_pool = self._pool
-        try:
-            async def _op() -> Any:
-                async with failed_pool.acquire(timeout=self._db_query_timeout_sec) as conn:
-                    return await conn.fetch(query, *args, timeout=self._db_query_timeout_sec)
-            rows = await self._run_db_operation(_op(), "fetch")
-            self._log_connection_restored_if_needed()
-            return rows
-        except Exception as e:
-            if isinstance(e, asyncio.TimeoutError):
-                self.logger.error(f"Fetch timed out, will reconnect without retrying: {e}")
-                await self._force_reconnect(failed_pool)
-                raise
-            self.logger.error(f"Fetch failed, will try to reconnect and retry: {e}")
-            await self._force_reconnect(failed_pool)
-            try:
-                retry_pool = self._pool
-                async def _op_retry() -> Any:
-                    async with retry_pool.acquire(timeout=self._db_query_timeout_sec) as conn:
-                        return await conn.fetch(query, *args, timeout=self._db_query_timeout_sec)
-                rows = await self._run_db_operation(_op_retry(), "fetch retry")
-                self._log_connection_restored_if_needed()
-                return rows
-            except Exception as e2:
-                self.logger.error(f"Fetch failed after reconnect: {e2}")
-                raise
+        return await self._query("fetch", query, args)
 
     async def _fetchval(self, query: str, *args) -> Any:
-        """
-        Выполнение SQL запроса с возвратом одного значения.
-        
-        Args:
-            query: SQL запрос
-            *args: Аргументы для запроса
-            
-        Returns:
-            Значение
-        """
-        await self._ensure_pool()
-        failed_pool = self._pool
-        try:
-            async def _op() -> Any:
-                async with failed_pool.acquire(timeout=self._db_query_timeout_sec) as conn:
-                    return await conn.fetchval(query, *args, timeout=self._db_query_timeout_sec)
-            value = await self._run_db_operation(_op(), "fetchval")
-            self._log_connection_restored_if_needed()
-            return value
-        except Exception as e:
-            if isinstance(e, asyncio.TimeoutError):
-                self.logger.error(f"Fetchval timed out, will reconnect without retrying: {e}")
-                await self._force_reconnect(failed_pool)
-                raise
-            self.logger.error(f"Fetchval failed, will try to reconnect and retry: {e}")
-            await self._force_reconnect(failed_pool)
-            try:
-                retry_pool = self._pool
-                async def _op_retry() -> Any:
-                    async with retry_pool.acquire(timeout=self._db_query_timeout_sec) as conn:
-                        return await conn.fetchval(query, *args, timeout=self._db_query_timeout_sec)
-                value = await self._run_db_operation(_op_retry(), "fetchval retry")
-                self._log_connection_restored_if_needed()
-                return value
-            except Exception as e2:
-                self.logger.error(f"Fetchval failed after reconnect: {e2}")
-                raise
+        return await self._query("fetchval", query, args)
 
     async def _fetchrow(self, query: str, *args) -> Optional[asyncpg.Record]:
-        """
-        Выполнение SQL запроса с возвратом одной строки.
-        
-        Args:
-            query: SQL запрос
-            *args: Аргументы для запроса
-            
-        Returns:
-            Одна строка из результата запроса или None
-        """
-        await self._ensure_pool()
-        failed_pool = self._pool
-        try:
-            async def _op() -> Any:
-                async with failed_pool.acquire(timeout=self._db_query_timeout_sec) as conn:
-                    return await conn.fetchrow(query, *args, timeout=self._db_query_timeout_sec)
-            row = await self._run_db_operation(_op(), "fetchrow")
-            self._log_connection_restored_if_needed()
-            return row
-        except Exception as e:
-            if isinstance(e, asyncio.TimeoutError):
-                self.logger.error(f"Fetchrow timed out, will reconnect without retrying: {e}")
-                await self._force_reconnect(failed_pool)
-                raise
-            self.logger.error(f"Fetchrow failed, will try to reconnect and retry: {e}")
-            await self._force_reconnect(failed_pool)
-            try:
-                retry_pool = self._pool
-                async def _op_retry() -> Any:
-                    async with retry_pool.acquire(timeout=self._db_query_timeout_sec) as conn:
-                        return await conn.fetchrow(query, *args, timeout=self._db_query_timeout_sec)
-                row = await self._run_db_operation(_op_retry(), "fetchrow retry")
-                self._log_connection_restored_if_needed()
-                return row
-            except Exception as e2:
-                self.logger.error(f"Fetchrow failed after reconnect: {e2}")
-                raise
+        return await self._query("fetchrow", query, args)
 
     async def _force_reconnect(self, failed_pool: Optional[asyncpg.Pool] = None) -> None:
         """
@@ -2470,86 +2500,27 @@ class HistoryTimescale(HistoryStorageInterface):
         внутри asyncpg (ошибки вида «another operation is in progress»).
         """
         async with self._bounded_lock(self._reconnect_lock, "reconnect lock (force_reconnect)"):
-            if self._stopping:
-                raise RuntimeError("HistoryTimescale is stopping")
-            old_pool: Optional[asyncpg.Pool] = None
-            async with self._bounded_lock(self._pool_lock, "pool lock (force_reconnect)"):
-                try:
-                    if (
-                        failed_pool is not None
-                        and self._pool is not failed_pool
-                        and self._is_pool_open(self._pool)
-                    ):
-                        self._perf_inc("db_reconnect_skipped_total")
-                        self.logger.warning(
-                            "Skipping PostgreSQL reconnect: pool was already replaced"
-                        )
-                        return
-                    if self._pool:
-                        old_pool = self._pool
-                    # Обнуляем ссылку на пул: новые операции дождутся завершения реконнекта
-                    # в _ensure_pool и не создадут конкурирующий пул.
-                    self._pool = None
-                except Exception as e:
-                    self.logger.error("Error while preparing to recreate pool: %r", e, exc_info=True)
-                    raise
-
-            # Закрываем старый пул уже вне блокировки, но синхронно
-            if old_pool is not None:
-                await self._close_pool_with_timeout(old_pool, "reconnect")
-
-            # Создаём новый пул под блокировкой, без использования _ensure_pool,
-            # чтобы избежать рекурсивного захвата замка.
+            # _ensure_pool и stop используют тот же замок на всём переходе.
+            # Иначе во время close() можно создать и сразу потерять второй пул.
             async with self._bounded_lock(self._pool_lock, "pool lock (recreate)"):
+                if self._stopping:
+                    raise RuntimeError("HistoryTimescale is stopping")
+                if failed_pool is not None and self._pool is not failed_pool and self._is_pool_open(self._pool):
+                    self._perf_inc("db_reconnect_skipped_total")
+                    self.logger.warning("Skipping PostgreSQL reconnect: pool was already replaced")
+                    return
+
+                old_pool, self._pool = self._pool, None
+                await self._close_pool_with_timeout(old_pool, "reconnect")
+                if self._stopping:
+                    raise RuntimeError("HistoryTimescale is stopping")
                 try:
                     self._pool = await self._create_pool_with_timeout("force_reconnect")
                     self._perf_inc("db_reconnects_total")
                     self.logger.info("Connection pool recreated successfully after failure")
                 except Exception as e:
-                    # Невозможно восстановить подключение к БД — критический уровень и проброс исключения наверх
                     self.logger.critical(f"Force reconnect failed, database remains unavailable: {e}")
                     raise
-
-    async def _terminate_stale_backends(self) -> None:
-        """
-        Снимает чужие сессии с тем же application_name.
-
-        Нужно после SIGKILL контейнера: старый backend может держать INSERT
-        часами и блокировать CREATE INDEX / новые записи. Своё соединение
-        и сессии других приложений не трогаем.
-        """
-        app_name = self._db_application_name
-        if not app_name:
-            return
-        try:
-            rows = await self._fetch(
-                """
-                SELECT pid
-                FROM pg_stat_activity
-                WHERE application_name = $1
-                  AND pid <> pg_backend_pid()
-                  AND datname = current_database()
-                """,
-                app_name,
-            )
-        except Exception as e:
-            self.logger.warning("Failed to list stale PostgreSQL backends: %s", e)
-            return
-        for row in rows:
-            pid = row["pid"]
-            try:
-                await self._execute("SELECT pg_terminate_backend($1)", pid)
-                self.logger.warning(
-                    "Terminated stale PostgreSQL backend pid=%s application_name=%s",
-                    pid,
-                    app_name,
-                )
-            except Exception as e:
-                self.logger.warning(
-                    "Failed to terminate stale PostgreSQL backend pid=%s: %s",
-                    pid,
-                    e,
-                )
 
     async def _index_state(self, index_name: str) -> Optional[bool]:
         """None — индекса нет, True — валиден, False — остался от прерванной онлайн-сборки."""
@@ -3157,10 +3128,10 @@ class HistoryTimescale(HistoryStorageInterface):
             except Exception as e:
                 if attempt == 1:
                     self.logger.error(
-                        "Flush variable batch failed, will reconnect and retry: %s",
+                        "Flush variable batch failed, will retry: %s",
                         e,
                     )
-                    await self._force_reconnect(failed_pool)
+                    await self._prepare_retry(failed_pool, e)
                 else:
                     self.logger.error("Flush variable batch failed after reconnect: %s", e)
                     raise
@@ -3217,10 +3188,10 @@ class HistoryTimescale(HistoryStorageInterface):
             except Exception as e:
                 if attempt == 1:
                     self.logger.error(
-                        "Flush event batch failed, will reconnect and retry: %s",
+                        "Flush event batch failed, will retry: %s",
                         e,
                     )
-                    await self._force_reconnect(failed_pool)
+                    await self._prepare_retry(failed_pool, e)
                 else:
                     self.logger.error("Flush event batch failed after reconnect: %s", e)
                     raise
@@ -3252,7 +3223,6 @@ class HistoryTimescale(HistoryStorageInterface):
             INSERT INTO "{self._schema}".variable_metadata (node_id, data_type, retention_period, max_records)
             VALUES ($1, $2, $3, $4)
             ON CONFLICT (node_id) DO UPDATE SET
-                data_type = EXCLUDED.data_type,
                 retention_period = EXCLUDED.retention_period,
                 max_records = EXCLUDED.max_records,
                 updated_at = NOW()
@@ -3448,7 +3418,7 @@ class HistoryTimescale(HistoryStorageInterface):
         """
         Инициализация кэша метаданных переменных (node_id -> variable_id).
 
-        Загружаем пары (node_id, variable_id) из таблицы variable_metadata
+        Загружаем идентификаторы и типы из таблицы variable_metadata
         пакетами, с ограничением по максимальному числу строк.
         """
         if not self._history_metadata_cache_enabled:
@@ -3465,7 +3435,7 @@ class HistoryTimescale(HistoryStorageInterface):
                 while total_loaded < max_rows:
                     rows = await conn.fetch(
                         f'''
-                        SELECT node_id, variable_id
+                        SELECT node_id, variable_id, data_type
                         FROM "{self._schema}".variable_metadata
                         WHERE variable_id > $1
                         ORDER BY variable_id
@@ -3482,6 +3452,7 @@ class HistoryTimescale(HistoryStorageInterface):
                         node_id_str = row["node_id"]
                         vid = row["variable_id"]
                         self._variable_metadata_cache[node_id_str] = vid
+                        self._variable_types[vid] = row["data_type"]
                         total_loaded += 1
                         last_variable_id = vid
                         if total_loaded >= max_rows:
@@ -3539,6 +3510,17 @@ class HistoryTimescale(HistoryStorageInterface):
             return
         if variable_id is None or datavalue is None:
             return
+        previous = self._last_values_cache.get(variable_id)
+        if (previous is not None and previous.SourceTimestamp and datavalue.SourceTimestamp
+                and previous.StatusCode.value != ua.StatusCodes.BadWaitingForInitialData):
+            old = previous.SourceTimestamp
+            new = datavalue.SourceTimestamp
+            if old.tzinfo is None:
+                old = old.replace(tzinfo=timezone.utc)
+            if new.tzinfo is None:
+                new = new.replace(tzinfo=timezone.utc)
+            if old > new:
+                return
         self._last_values_cache[variable_id] = datavalue
 
     def _event_to_binary_map(self, ev_dict: dict) -> dict:
@@ -3794,6 +3776,76 @@ class HistoryTimescale(HistoryStorageInterface):
             self.logger.error(f"Failed to register event source {source_id}: {e}")
             raise
     
+    async def _sync_variable_type(self, variable_id: int, data_type: str) -> None:
+        if data_type == "Unknown":
+            return
+        async with self._type_locks[variable_id % len(self._type_locks)]:
+            if self._variable_types.get(variable_id) == data_type:
+                return
+            self._variable_types.pop(variable_id, None)
+            await self._execute(f'''
+                UPDATE "{self._schema}".variable_metadata
+                SET data_type = $1, updated_at = NOW()
+                WHERE variable_id = $2 AND data_type IS DISTINCT FROM $1
+            ''', data_type, variable_id)
+            if self._history_metadata_cache_enabled:
+                self._variable_types[variable_id] = data_type
+
+    async def _replay_variables(self, payloads: List[str]) -> None:
+        items = []
+        types = {}
+        for payload in payloads:
+            node, source, server, status, encoded, data_type = json.loads(payload)
+            vid = self._variable_metadata_cache.get(node)
+            if vid is None:
+                vid = await self._fetchval(
+                    f'SELECT variable_id FROM "{self._schema}".variable_metadata WHERE node_id=$1', node,
+                )
+                if vid is None:
+                    vid = await self._save_variable_metadata(node, None, 0)
+                self._variable_metadata_cache[node] = vid
+            binary = base64.b64decode(encoded, validate=True)
+            dv = ua.DataValue(
+                Value=variant_from_binary(Buffer(binary)),
+                StatusCode_=ua.StatusCode(decode_status(status)),
+                SourceTimestamp=datetime.fromisoformat(source),
+                ServerTimestamp=datetime.fromisoformat(server),
+            )
+            items.append(VariableWriteItem(
+                vid, node, dv.SourceTimestamp, dv.ServerTimestamp, status,
+                int(dv.Value.VariantType), binary, self._build_group_key_from_node_id(node), dv,
+            ))
+            types[vid] = data_type
+        for vid, data_type in types.items():
+            await self._sync_variable_type(vid, data_type)
+        await self._flush_variable_batch(items)
+
+    async def _replay_events(self, payloads: List[str]) -> None:
+        items = []
+        for payload in payloads:
+            source, event_type, stamp, fields = json.loads(payload)
+            sid = self._event_source_cache.get(source)
+            if sid is None:
+                sid = await self._fetchval(
+                    f'SELECT source_id FROM "{self._schema}".event_sources WHERE source_node_id=$1', source,
+                )
+                if sid is None:
+                    sid = await self._save_event_source(source, None, 0)
+                self._event_source_cache[source] = sid
+            eid = self._event_type_cache.get(event_type)
+            if eid is None:
+                eid = await self._fetchval(
+                    f'SELECT event_type_id FROM "{self._schema}".event_types WHERE event_type_name=$1', event_type,
+                )
+                if eid is None:
+                    sid, eid = await self._save_event_metadata(event_type, source, [], None, 0)
+                self._event_type_cache[event_type] = eid
+            items.append(EventWriteItem(
+                sid, eid, datetime.fromisoformat(stamp), json.dumps(fields),
+                self._build_group_key_from_node_id(source),
+            ))
+        await self._flush_event_batch(items)
+
     async def save_node_value(self, node_id: ua.NodeId, datavalue: ua.DataValue) -> None:
         """
         Сохранение значения узла в единую таблицу истории переменных.
@@ -3818,6 +3870,22 @@ class HistoryTimescale(HistoryStorageInterface):
         else:
             # Если подавление выключено, очищаем возможный накопленный флаг
             self._pending_initial_datachange_skip.pop(node_id_str, None)
+
+        if self._history_spool_dir:
+            # До локального COMMIT никаких обращений к PostgreSQL, даже при
+            # первом появлении узла. На диске сохраняется стабильный NodeId.
+            now = datetime.now(timezone.utc)
+            payload = json.dumps([
+                node_id_str, (datavalue.SourceTimestamp or datavalue.ServerTimestamp or now).isoformat(),
+                (datavalue.ServerTimestamp or now).isoformat(), status_from_datavalue(datavalue),
+                base64.b64encode(variant_to_binary(datavalue.Value)).decode("ascii"),
+                self._get_node_data_type(node_id, datavalue),
+            ])
+            await self._value_write_buffer.enqueue(
+                payload, sync=self._history_write_read_consistency_mode == "global",
+            )
+            self._update_last_values_cache(self._variable_metadata_cache.get(node_id_str), datavalue)
+            return
 
         try:
             # Получаем variable_id из mapping
@@ -3920,23 +3988,8 @@ class HistoryTimescale(HistoryStorageInterface):
                 ''', variable_id, datavalue.SourceTimestamp, datavalue.ServerTimestamp,
                     status_from_datavalue(datavalue), variant_type, variant_binary)
 
-            # Обновляем тип данных в метаданных на основе реального DataValue только при изменении
-            if datavalue and hasattr(datavalue, 'Value') and datavalue.Value is not None:
-                actual_data_type = self._get_node_data_type(node_id, datavalue)
-                if actual_data_type != "Unknown":
-                    # Проверяем, изменился ли тип данных
-                    current_data_type = await self._fetchval(f'''
-                        SELECT data_type FROM "{self._schema}".variable_metadata 
-                        WHERE variable_id = $1
-                    ''', variable_id)
-                    
-                    # Обновляем только если тип изменился
-                    if current_data_type != actual_data_type:
-                        await self._execute(f'''
-                            UPDATE "{self._schema}".variable_metadata 
-                            SET data_type = $1, updated_at = NOW() 
-                            WHERE variable_id = $2
-                        ''', actual_data_type, variable_id)
+            # Пакетная запись не должна занимать по соединению на каждое измерение.
+            await self._sync_variable_type(variable_id, self._get_node_data_type(node_id, datavalue))
 
         except Exception as e:
             self._perf_inc("save_node_value_errors_total")
@@ -3963,6 +4016,18 @@ class HistoryTimescale(HistoryStorageInterface):
 
         if event_type is None:
             self.logger.error("save_event: event.EventType is None")
+            return
+
+        if self._history_spool_dir:
+            stamp = getattr(event, 'Time', None) or getattr(event, 'time', None) or datetime.now(timezone.utc)
+            fields = event.get_event_props_as_fields_dict() if hasattr(event, 'get_event_props_as_fields_dict') else {}
+            payload = json.dumps([
+                self._format_node_id(event.SourceNode), self._format_node_id(event_type),
+                stamp.isoformat(), self._event_to_binary_map(fields),
+            ])
+            await self._event_write_buffer.enqueue(
+                payload, sync=self._history_write_read_consistency_mode == "global",
+            )
             return
 
         try:
@@ -5192,13 +5257,5 @@ class HistoryTimescale(HistoryStorageInterface):
         return stats
 
     async def close(self) -> None:
-        """Закрытие модуля историзации"""
-        # Останавливаем фоновые буферы записи
-        if self._value_write_buffer:
-            await self._value_write_buffer.stop()
-        if self._event_write_buffer:
-            await self._event_write_buffer.stop()
-
-        if self._pool:
-            await self._pool.close()
-            self.logger.info("HistoryTimescale closed")
+        """Останавливаем и монитор, иначе он заново откроет закрытый пул."""
+        await self.stop()

@@ -13,6 +13,8 @@ from uapg.v2.storage_mode import StorageMode
 
 def _make_pool(name: str):
     pool = SimpleNamespace(name=name, _closed=False, _closing=False)
+    pool.get_size = lambda: 1
+    pool.get_idle_size = lambda: 1
     pool.close = AsyncMock()
     pool.terminate = lambda: None
     return pool
@@ -76,7 +78,7 @@ async def test_failed_reconnect_then_ensure_pool_rebinds_v2_refs():
     pool_b = _make_pool("B")
     _bind_helpers(history, pool_a)
 
-    with patch("asyncpg.create_pool", new=AsyncMock(side_effect=OSError("database system is shutting down"))):
+    with patch("asyncpg.connect", new=AsyncMock(side_effect=OSError("database system is shutting down"))):
         with pytest.raises(OSError, match="shutting down"):
             await history._force_reconnect(pool_a)
 

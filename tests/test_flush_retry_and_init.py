@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock
 
+import asyncpg
 import pytest
 
 sys.modules.setdefault("psycopg", Mock())
@@ -42,7 +43,11 @@ def _open_pool() -> Mock:
 
 
 @pytest.mark.asyncio
-async def test_flush_variable_batch_retries_after_timeout():
+@pytest.mark.parametrize("failure, reconnects", [
+    (TimeoutError("flush variable batch timed out after 120.0s (layer=flush)"), 1),
+    (asyncpg.TooManyConnectionsError("no slots"), 0),
+])
+async def test_flush_variable_batch_retries_after_failure(failure, reconnects):
     history = HistoryTimescale()
     history._ensure_pool = AsyncMock()
     history._force_reconnect = AsyncMock()
@@ -56,7 +61,7 @@ async def test_flush_variable_batch_retries_after_timeout():
     async def fake_conn(_pool):
         calls["n"] += 1
         if calls["n"] == 1:
-            raise TimeoutError("flush variable batch timed out after 120.0s (layer=flush)")
+            raise failure
         conn = Mock()
         conn.executemany = AsyncMock()
         yield conn
@@ -66,7 +71,7 @@ async def test_flush_variable_batch_retries_after_timeout():
     await history._flush_variable_batch([_sample_item()])
 
     assert calls["n"] == 2
-    history._force_reconnect.assert_awaited_once()
+    assert history._force_reconnect.await_count == reconnects
     history._update_last_values_cache.assert_called_once()
 
 
@@ -204,18 +209,21 @@ async def test_ensure_index_disabled_still_builds_on_empty_table():
 
 
 @pytest.mark.asyncio
-async def test_terminate_stale_backends_filters_by_application_name():
+async def test_startup_does_not_terminate_other_connections_with_same_app_name():
     history = HistoryTimescale(db_application_name="uapg-history")
-    history._fetch = AsyncMock(return_value=[{"pid": 11}, {"pid": 22}])
+    history._ensure_pool = AsyncMock()
+    history._create_metadata_tables = AsyncMock()
+    history._init_metadata_cache = AsyncMock()
+    history._init_last_values_cache = AsyncMock()
+    history._reconnect_monitor = AsyncMock()
+    history._fetch = AsyncMock(return_value=[{"pid": 11}])
     history._execute = AsyncMock()
 
-    await history._terminate_stale_backends()
-
-    query, app_name = history._fetch.await_args.args
-    assert "pg_stat_activity" in query
-    assert app_name == "uapg-history"
-    terminated = [call.args[1] for call in history._execute.await_args_list]
-    assert terminated == [11, 22]
+    await history.init()
+    await history.close()
+    history._create_metadata_tables.assert_awaited_once()
+    history._execute.assert_not_awaited()
+    assert history._reconnect_task is None
 
 
 @pytest.mark.asyncio
