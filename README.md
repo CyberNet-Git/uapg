@@ -6,6 +6,10 @@
 
 UAPG - это модуль для хранения исторических данных OPC UA в PostgreSQL с поддержкой TimescaleDB для эффективной работы с временными рядами. 
 
+### Планы запросов истории значений
+
+Для чтения страницы `read_node_history` в TimescaleDB нужен PostgreSQL 12 или новее. Транзакция чтения выполняет `SET LOCAL plan_cache_mode = force_custom_plan`. Планировщик видит временные границы каждой страницы даже при повторном использовании подготовленного запроса. При завершении транзакции восстанавливается предыдущий режим. Изменять настройки базы или пула не требуется.
+
 ### HistoryTimescaleV2 — typed events storage (0.2.0)
 
 - **HistoryTimescaleV2** — dual-write в legacy `events_history` и v2 (`events_ts` + typed tables `evt_<slug>`)

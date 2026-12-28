@@ -265,3 +265,43 @@ class TestFetchIsNarrow:
         history_queries = [s for s in calls if "variables_history" in s]
         assert len(history_queries) == 1, "фолбэк по истории обязан укладываться в один запрос"
         assert "variantbinary" in history_queries[0]
+
+
+@pytest.mark.asyncio
+async def test_history_uses_custom_plan_only_inside_page_transaction():
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    history = _history()
+    node = ua.NodeId("TestVariable", 1)
+    history._datachanges_period[node] = (timedelta(days=1), 0, VARIABLE_ID)
+    history._ensure_pool = AsyncMock()
+    actions = []
+
+    @asynccontextmanager
+    async def transaction(*, readonly):
+        assert readonly
+        actions.append("start")
+        try:
+            yield
+        finally:
+            actions.append("end")
+
+    async def execute(query, **kwargs):
+        assert query == "SET LOCAL plan_cache_mode = force_custom_plan"
+        actions.append("custom")
+
+    async def fetch(query, *args, **kwargs):
+        actions.append("page" if "variables_history" in query else "other")
+        return []
+
+    @asynccontextmanager
+    async def acquire(**kwargs):
+        yield SimpleNamespace(transaction=transaction, execute=execute, fetch=fetch)
+
+    history._pool = SimpleNamespace(acquire=acquire)
+    now = datetime.now(timezone.utc)
+    for _ in range(7):
+        await history.read_node_history(node, now - timedelta(hours=1), now, 100)
+    await history._fetch("SELECT 1")
+    assert actions == ["start", "custom", "page", "end"] * 7 + ["other"]

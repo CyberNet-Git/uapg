@@ -66,7 +66,8 @@ def _history_with_rows(rows: List[Dict[str, Any]], **kwargs: Any) -> HistoryTime
     history.node_id = node_id  # type: ignore[attr-defined]
     history.fetch_calls = []  # type: ignore[attr-defined]
 
-    async def _fetch(sql: str, *args: Any) -> List[Dict[str, Any]]:
+    async def _fetch(sql: str, *args: Any, custom_plan=False) -> List[Dict[str, Any]]:
+        assert custom_plan
         variable_id, start, end, limit = args
         history.fetch_calls.append({"limit": limit, "start": start, "end": end, "sql": sql})
         assert variable_id == VARIABLE_ID

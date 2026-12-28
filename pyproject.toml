@@ -1,6 +1,6 @@
 [project]
 name = "uapg"
-version = "0.2.27"
+version = "0.2.28"
 description = "OPC UA PostgreSQL History Storage Backend"
 readme = "README.md"
 authors = [

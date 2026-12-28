@@ -2454,7 +2454,7 @@ class HistoryTimescale(HistoryStorageInterface):
             return
         await self._force_reconnect(pool)
 
-    async def _query(self, operation: str, query: str, args: tuple) -> Any:
+    async def _query(self, operation: str, query: str, args: tuple, *, custom_plan: bool = False) -> Any:
         """Одна повторная попытка. При исчерпании слотов сохраняем рабочий пул."""
         for attempt in (1, 2):
             await self._ensure_pool()
@@ -2463,6 +2463,16 @@ class HistoryTimescale(HistoryStorageInterface):
             async def run() -> Any:
                 async with pool.acquire(timeout=self._db_query_timeout_sec) as conn:
                     method = getattr(conn, operation)
+                    if custom_plan:
+                        # Для общей формы запроса TimescaleDB вынуждена планировать
+                        # все чанки. Параметры страницы известны уже при планировании
+                        # custom plan. SET LOCAL не меняет другие операции пула.
+                        async with conn.transaction(readonly=True):
+                            await conn.execute(
+                                "SET LOCAL plan_cache_mode = force_custom_plan",
+                                timeout=self._db_query_timeout_sec,
+                            )
+                            return await method(query, *args, timeout=self._db_query_timeout_sec)
                     return await method(query, *args, timeout=self._db_query_timeout_sec)
 
             try:
@@ -2483,8 +2493,8 @@ class HistoryTimescale(HistoryStorageInterface):
     async def _execute(self, query: str, *args) -> Any:
         return await self._query("execute", query, args)
 
-    async def _fetch(self, query: str, *args) -> List[asyncpg.Record]:
-        return await self._query("fetch", query, args)
+    async def _fetch(self, query: str, *args, custom_plan: bool = False) -> List[asyncpg.Record]:
+        return await self._query("fetch", query, args, custom_plan=custom_plan)
 
     async def _fetchval(self, query: str, *args) -> Any:
         return await self._query("fetchval", query, args)
@@ -4217,7 +4227,7 @@ class HistoryTimescale(HistoryStorageInterface):
             # поэтому исчерпанная выборка ровно в limit строк тоже отдавала метку и стоила
             # клиенту лишнего пустого round-trip.
             rows = await self._fetch(
-                select_sql, variable_id, start_time, end_time, window.page_limit + 1
+                select_sql, variable_id, start_time, end_time, window.page_limit + 1, custom_plan=True
             )
             #self.logger.debug(f"read_node_history: {len(rows)} rows")
             cont_ts = None
